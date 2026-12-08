@@ -47,6 +47,7 @@ public class LazyLoot : IDalamudPlugin, IDisposable
         PunishLibMain.Init(pluginInterface, "LazyLoot", new AboutPlugin() { Developer = "53m1k0l0n/Gidedin" });
 
         Config = Svc.PluginInterface.GetPluginConfig() as Configuration ?? new Configuration();
+        UI.Fonts.Init();
         _configUi = new ConfigUi();
         _dtrEntry = Svc.DtrBar.Get("LazyLoot");
         _dtrEntry.OnClick = OnDtrClick;
@@ -192,6 +193,10 @@ public class LazyLoot : IDalamudPlugin, IDisposable
         Svc.Commands.RemoveHandler("/lazy");
         Svc.Commands.RemoveHandler("/fulf");
 
+        // Stop the window drawing before the services it uses go away
+        _configUi.Dispose();
+        UI.Fonts.Dispose();
+        UI.AccentLogo.Dispose();
         ECommonsMain.Dispose();
         PunishLibMain.Dispose();
         Svc.Log.Information(">>Stop LazyLoot<<");
@@ -347,7 +352,6 @@ public class LazyLoot : IDalamudPlugin, IDisposable
 
     private void NoticeLoot(IHandleableChatMessage handler)
     {
-        Svc.Log.Debug($"{handler.LogKind} {handler.Message}");
         if (!Config.FulfEnabled || handler.LogKind != XivChatType.SystemMessage) return;
         // do a few checks to see if the message is the weekly lockout message the game sends
         if (CheckAndUpdateWeeklyLockoutDutyFlag(handler.Message)) return;

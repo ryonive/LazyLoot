@@ -1,23 +1,25 @@
 using Dalamud.Bindings.ImGui;
-using Dalamud.Interface.Colors;
-using Dalamud.Interface.Components;
+using Dalamud.Interface;
 using Dalamud.Interface.Textures;
 using Dalamud.Interface.Textures.TextureWraps;
+using Dalamud.Interface.Utility;
+using Dalamud.Interface.Utility.Raii;
 using Dalamud.Interface.Windowing;
 using ECommons;
 using ECommons.DalamudServices;
 using ECommons.ImGuiMethods;
 using FFXIVClientStructs.FFXIV.Client.Game.UI;
+using LazyLoot.UI;
 using Lumina.Excel;
 using Lumina.Excel.Sheets;
 using PunishLib.ImGuiMethods;
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Text.Json;
-using ECommons.Reflection;
 
 namespace LazyLoot;
 
@@ -26,6 +28,21 @@ public class ConfigUi : Window, IDisposable
     private static List<CustomRestriction> _importedRestrictions;
     private static int _debugValue;
     private readonly WindowSystem _windowSystem = new();
+
+    private enum Page
+    {
+        Rolling,
+        Fulf,
+        Output,
+        Restrictions,
+        ItemRules,
+        DutyRules,
+        Diagnostics,
+        About,
+        Debug,
+    }
+
+    private Page _page = Page.Rolling;
 
     [StructLayout(LayoutKind.Explicit, Size = 0x40)]
     private struct DebugLootItem
@@ -47,13 +64,14 @@ public class ConfigUi : Window, IDisposable
         [FieldOffset(0x38)] public LootMode LootMode;
     }
 
-    public ConfigUi() : base("Lazy Loot Config")
+    public ConfigUi() : base("LazyLoot###LazyLootConfig")
     {
         SizeConstraints = new WindowSizeConstraints
         {
-            MinimumSize = new Vector2(400, 200),
+            MinimumSize = new Vector2(560, 380),
             MaximumSize = new Vector2(99999, 99999)
         };
+        Flags = ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse;
         _windowSystem.AddWindow(this);
         Svc.PluginInterface.UiBuilder.Draw += _windowSystem.Draw;
     }
@@ -64,49 +82,498 @@ public class ConfigUi : Window, IDisposable
         GC.SuppressFinalize(this);
     }
 
-    public override void Draw()
+    public override void PreDraw()
     {
-        if (ImGui.BeginTabBar("config"))
+        Theme.PushForWindow();
+        base.PreDraw();
+    }
+
+    public override void PostDraw()
+    {
+        Theme.PopForWindow();
+        base.PostDraw();
+    }
+
+    public override void OnClose()
+    {
+        LazyLoot.Config.Save();
+        base.OnClose();
+    }
+
+    #region Sidebar
+
+    /// <summary>The sidebar pages in display order. Debug only shows in debug builds.</summary>
+    private static IEnumerable<Page> NavEntries()
+    {
+        foreach (var page in Enum.GetValues<Page>())
         {
-            if (ImGui.BeginTabItem("Features"))
-            {
-                DrawFeatures();
-                ImGui.Separator();
-                DrawRollingDelay();
-                ImGui.Separator();
-                DrawChatAndToast();
-                ImGui.Separator();
-                DrawDtrToggle();
-                ImGui.Separator();
-                DrawFulf();
-                ImGui.Separator();
-                DrawDiagnostics();
-                ImGui.EndTabItem();
-            }
-
-            if (ImGui.BeginTabItem("User Restriction"))
-            {
-                DrawUserRestriction();
-                ImGui.EndTabItem();
-            }
-
-            if (ImGui.BeginTabItem("About"))
-            {
-                AboutTab.Draw("LazyLoot");
-                ImGui.EndTabItem();
-            }
-
-#if DEBUG
-            if (ImGui.BeginTabItem("Debug"))
-            {
-                DrawDebug();
-                ImGui.EndTabItem();
-            }
+#if !DEBUG
+            if (page == Page.Debug) continue;
 #endif
-
-            ImGui.EndTabBar();
+            yield return page;
         }
     }
+
+    private static string NameOf(Page page) => page switch
+    {
+        Page.Rolling => "Rolling",
+        Page.Fulf => "FULF",
+        Page.Output => "Output",
+        Page.Restrictions => "Restrictions",
+        Page.ItemRules => "Item Rules",
+        Page.DutyRules => "Duty Rules",
+        Page.Diagnostics => "Diagnostics",
+        Page.About => "About",
+        Page.Debug => "Debug",
+        _ => page.ToString(),
+    };
+
+    private static FontAwesomeIcon IconFor(Page page) => page switch
+    {
+        Page.Rolling => FontAwesomeIcon.Dice,
+        Page.Fulf => FontAwesomeIcon.Magic,
+        Page.Output => FontAwesomeIcon.Comments,
+        Page.Restrictions => FontAwesomeIcon.Filter,
+        Page.ItemRules => FontAwesomeIcon.Box,
+        Page.DutyRules => FontAwesomeIcon.Dungeon,
+        Page.Diagnostics => FontAwesomeIcon.Stethoscope,
+        Page.About => FontAwesomeIcon.InfoCircle,
+        Page.Debug => FontAwesomeIcon.Bug,
+        _ => FontAwesomeIcon.Circle,
+    };
+
+    /// <summary>A fixed width that fits the longest page name, so nothing is cut off and the column never needs resizing.</summary>
+    private static float SidebarWidth()
+    {
+        var longest = 0f;
+        foreach (var page in NavEntries())
+            longest = MathF.Max(longest, ImGui.CalcTextSize(NameOf(page)).X);
+
+        // panel padding + row padding + icon slot + gap + label
+        var width = Theme.Px(Theme.Space.Sm) * 2f + Theme.Px(Theme.Space.Md) * 2f + Theme.Px(22f) +
+                    Theme.Px(Theme.Space.Sm) + longest;
+        return Math.Clamp(width, Theme.Px(170f), Theme.Px(300f));
+    }
+
+    /// <summary>The sidebar's own surface: a darker rounded panel with a border, a faint top highlight and an accent wash.</summary>
+    private static void DrawSidebarPanel()
+    {
+        var min = ImGui.GetWindowPos();
+        var max = min + ImGui.GetWindowSize();
+        var rounding = Theme.Px(Theme.Radius.Lg);
+        var draw = ImGui.GetWindowDrawList();
+        draw.AddRectFilled(min, max, Theme.U32(Theme.Sidebar), rounding);
+
+        // A soft wash of the accent behind the header, fading in from nothing and back out, so there is no hard line
+        var washPeak = min.Y + MathF.Min(Theme.Px(56f), (max.Y - min.Y) / 3f);
+        var washEnd = min.Y + MathF.Min(Theme.Px(170f), max.Y - min.Y);
+        var washClear = Theme.U32(Theme.Accent with { W = 0f });
+        var washFull = Theme.U32(Theme.Accent with { W = 0.08f });
+        draw.AddRectFilledMultiColor(
+            new Vector2(min.X + 1f, min.Y + 1f), new Vector2(max.X - 1f, washPeak),
+            washClear, washClear, washFull, washFull);
+        draw.AddRectFilledMultiColor(
+            new Vector2(min.X + 1f, washPeak), new Vector2(max.X - 1f, washEnd),
+            washFull, washFull, washClear, washClear);
+
+        draw.AddRect(min, max, Theme.U32(Theme.Border), rounding, ImDrawFlags.None, 1f);
+        Widgets.TopHighlight(draw, min, max, rounding);
+    }
+
+    private static bool _logoHovered;
+
+    /// <summary>
+    ///     The logo on a soft accent halo, with the plugin name and version beneath it. The logo is recoloured
+    ///     to the chosen accent.
+    /// </summary>
+    private static void DrawSidebarHeader()
+    {
+        var size = Theme.Row(92f) * Theme.RowScale; // shrinks faster than rows: it is only decoration
+        var avail = ImGui.GetContentRegionAvail().X;
+        // Room above the logo for the halo, which would otherwise be clipped by the top of the panel
+        ImGui.Dummy(new Vector2(0, Theme.Px(Theme.Space.Xl)));
+        ImGui.SetCursorPosX(ImGui.GetCursorPosX() + MathF.Max(0f, (avail - size) / 2f));
+
+        var pos = ImGui.GetCursorScreenPos();
+        var centre = pos + new Vector2(size / 2f);
+        var glow = Anim.Ease(ImGui.GetID("###LazyLootLogoGlow"), _logoHovered ? 1f : 0f, 10f);
+
+        // Halo: two offset stacks of translucent discs, one per gradient end, growing on hover
+        var draw = ImGui.GetWindowDrawList();
+        const int layers = 10;
+        var offset = size * 0.10f;
+        var winPos = ImGui.GetWindowPos();
+        var winSize = ImGui.GetWindowSize();
+        // Never let a disc reach the panel's edges: a clipped halo shows as a hard line
+        var room = MathF.Min(centre.Y - offset - winPos.Y,
+            MathF.Min(centre.X - offset - winPos.X, winPos.X + winSize.X - centre.X - offset)) - Theme.Px(2f);
+        var baseRadius = size * 0.18f;
+        var reach = MathF.Max(0f, MathF.Min(size * (0.34f + 0.08f * glow), room - baseRadius));
+        for (var i = layers; i >= 1; i--)
+        {
+            var radius = reach * i / layers + baseRadius;
+            var alpha = (0.022f + 0.014f * glow) * (1f - (i - 1f) / layers * 0.5f);
+            draw.AddCircleFilled(centre + new Vector2(-offset, -offset), radius,
+                Theme.U32(Theme.AccentFrom with { W = alpha }), 48);
+            draw.AddCircleFilled(centre + new Vector2(offset, offset), radius,
+                Theme.U32(Theme.AccentTo with { W = alpha }), 48);
+        }
+
+        var iconPath = Path.Combine(Svc.PluginInterface.AssemblyLocation.DirectoryName!, "Images", "lazyloot-icon.png");
+        // Dalamud's shared texture cache loads the file in the background and owns the texture, so nothing
+        // of ours is left running when the plugin unloads (ECommons' ThreadLoadImageHandler was).
+        IDalamudTextureWrap? logo = null;
+        try
+        {
+            logo = Svc.Texture.GetFromFile(iconPath).GetWrapOrDefault();
+        }
+        catch (ObjectDisposedException)
+        {
+            // The plugin is unloading; skip the logo for this last frame
+        }
+        if (logo != null)
+            ImGui.Image(AccentLogo.Get(logo).Handle, new Vector2(size));
+        else
+            ImGui.Dummy(new Vector2(size));
+        _logoHovered = ImGui.IsItemHovered();
+
+        // Name, then the version as a badge, both centred
+        const string name = "LazyLoot";
+        ImGui.SetCursorPosX(ImGui.GetCursorPosX() + MathF.Max(0f, (avail - ImGui.CalcTextSize(name).X) / 2f));
+        ImGui.TextUnformatted(name);
+
+        var version = $"v{typeof(LazyLoot).Assembly.GetName().Version}";
+        ImGui.SetCursorPosX(ImGui.GetCursorPosX() + MathF.Max(0f, (avail - Widgets.BadgeWidth(version)) / 2f));
+        Widgets.Badge(version);
+        ImGui.Dummy(new Vector2(0, Theme.Px(Theme.Space.Xs)));
+    }
+
+    /// <summary>A row of preset accent colours, then the light/dark toggle and the UI spacing button.</summary>
+    private static void DrawAccentSwatches()
+    {
+        var config = LazyLoot.Config;
+        var size = Theme.Px(14f);
+        var gap = Theme.Px(Theme.Space.Xs);
+        var modeGap = Theme.Px(Theme.Space.Sm);
+        var total = Theme.AccentPresets.Length * size + (Theme.AccentPresets.Length - 1) * gap + (modeGap + size) * 2f;
+        ImGui.SetCursorPosX(ImGui.GetCursorPosX() + MathF.Max(0f, (ImGui.GetContentRegionAvail().X - total) / 2f));
+        var dl = ImGui.GetWindowDrawList();
+        for (var i = 0; i < Theme.AccentPresets.Length; i++)
+        {
+            var colour = Theme.AccentPresets[i];
+            var pos = ImGui.GetCursorScreenPos();
+            if (ImGui.InvisibleButton($"###accent{i}", new Vector2(size, size)))
+            {
+                config.AccentColor = colour;
+                config.Save();
+            }
+
+            var hovered = ImGui.IsItemHovered();
+            var focused = Widgets.HasNavFocus();
+            if (hovered || focused) ImGui.SetTooltip(i == 0 ? "Accent: Coral (default)" : "Accent colour");
+            if (hovered) ImGui.SetMouseCursor(ImGuiMouseCursor.Hand);
+            var c = hovered ? Vector4.Lerp(colour, Vector4.One, 0.17f) : colour;
+            dl.AddCircleFilled(pos + new Vector2(size / 2f), size / 2f, Theme.U32(c));
+            if (config.AccentColor == colour)
+                dl.AddCircle(pos + new Vector2(size / 2f), size / 2f + Theme.Px(2f), Theme.U32(Theme.Text), 0,
+                    Theme.Px(1.5f));
+            if (focused)
+                Widgets.FocusRing(pos, pos + new Vector2(size), size / 2f);
+            if (i < Theme.AccentPresets.Length - 1) ImGui.SameLine(0, gap);
+        }
+
+        ImGui.SameLine(0, modeGap);
+        if (IconToggle("###themeMode", config.LightMode ? FontAwesomeIcon.Moon : FontAwesomeIcon.Sun, size,
+                config.LightMode ? "Switch to the dark theme" : "Switch to the light theme"))
+        {
+            config.LightMode = !config.LightMode;
+            config.Save();
+        }
+
+        ImGui.SameLine(0, modeGap);
+        if (IconToggle("###uiSpacing", FontAwesomeIcon.TextHeight, size, $"UI spacing: {config.UiSpacing}"))
+            ImGui.OpenPopup("###uiSpacingPopup");
+        DrawSpacingPopup();
+
+        ImGui.Spacing();
+    }
+
+    /// <summary>A small icon button in muted text colour that turns to full text colour on hover.</summary>
+    private static bool IconToggle(string id, FontAwesomeIcon icon, float size, string tooltip)
+    {
+        var pos = ImGui.GetCursorScreenPos();
+        var clicked = ImGui.InvisibleButton(id, new Vector2(size, size));
+        var hovered = ImGui.IsItemHovered();
+        var focused = Widgets.HasNavFocus();
+        if (hovered || focused)
+            ImGui.SetTooltip(tooltip);
+        if (hovered)
+            ImGui.SetMouseCursor(ImGuiMouseCursor.Hand);
+
+        var glyph = icon.ToIconString();
+        using (ImRaii.PushFont(UiBuilder.IconFont))
+        {
+            var fontSize = ImGui.GetFontSize() * 0.85f;
+            var glyphSize = ImGui.CalcTextSize(glyph) * 0.85f;
+            var colour = hovered || focused ? Theme.Text : Theme.TextMuted;
+            ImGui.GetWindowDrawList().AddText(UiBuilder.IconFont, fontSize, pos + (new Vector2(size) - glyphSize) / 2f,
+                Theme.U32(colour), glyph);
+        }
+
+        if (focused)
+            Widgets.FocusRing(pos, pos + new Vector2(size), Theme.Px(Theme.Radius.Sm));
+        return clicked;
+    }
+
+    private static void DrawSpacingPopup()
+    {
+        var config = LazyLoot.Config;
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(Theme.Px(Theme.Space.Md)));
+        ImGui.PushStyleVar(ImGuiStyleVar.PopupBorderSize, 1f);
+        ImGui.PushStyleColor(ImGuiCol.Border, Theme.Border);
+        if (ImGui.BeginPopup("###uiSpacingPopup"))
+        {
+            Widgets.GroupLabel("UI spacing");
+            foreach (var spacing in Enum.GetValues<UiSpacing>())
+            {
+                if (Widgets.Chip($"###spacing{spacing}", $"{spacing}", config.UiSpacing == spacing))
+                {
+                    config.UiSpacing = spacing;
+                    config.Save();
+                }
+
+                ImGui.SameLine(0, Theme.Px(Theme.Space.Xs));
+            }
+
+            ImGui.NewLine();
+            ImGui.PushStyleColor(ImGuiCol.Text, Theme.TextMuted);
+            ImGui.TextUnformatted(
+                "How tightly the window is laid out. Compact and Dense\nshrink gaps, padding and rows to fit more on screen.");
+            ImGui.PopStyleColor();
+            ImGui.EndPopup();
+        }
+
+        ImGui.PopStyleColor();
+        ImGui.PopStyleVar(2);
+    }
+
+    #endregion
+
+    public override void Draw()
+    {
+        // Every table, child and push below is a scope, so if anything throws they all still close as the
+        // exception unwinds. Left open, they would corrupt ImGui's table state and crash the game a frame later.
+        try
+        {
+            DrawContents();
+        }
+        catch (Exception e)
+        {
+            e.Log();
+        }
+    }
+
+    private void DrawContents()
+    {
+        Theme.TitleBarAccent();
+
+        var height = ImGui.GetContentRegionAvail().Y;
+
+        // The layout table's cell padding is read when the table begins, so it's popped straight away:
+        // left pushed, every table on the pages would inherit zero vertical padding.
+        ImRaii.TableDisposable layout;
+        using (ImRaii.PushStyle(ImGuiStyleVar.CellPadding, new Vector2(Theme.Px(5f), 0)))
+            layout = ImRaii.Table("###LazyLootLayout", 2, ImGuiTableFlags.NoSavedSettings);
+
+        using (layout)
+        {
+            if (!layout) return;
+
+            ImGui.TableSetupColumn("###LeftColumn", ImGuiTableColumnFlags.WidthFixed | ImGuiTableColumnFlags.NoResize,
+                SidebarWidth());
+            ImGui.TableSetupColumn("###RightColumn", ImGuiTableColumnFlags.WidthStretch);
+            ImGui.TableNextColumn();
+
+            var regionSize = ImGui.GetContentRegionAvail();
+            using (ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(Theme.Px(Theme.Space.Sm))))
+            using (var left = ImRaii.Child("###LazyLootLeft", regionSize with { Y = height }, false,
+                       ImGuiWindowFlags.NoDecoration | ImGuiWindowFlags.NoScrollWithMouse |
+                       ImGuiWindowFlags.AlwaysUseWindowPadding))
+            {
+                if (left)
+                    DrawSidebar();
+            }
+
+            ImGui.TableNextColumn();
+            using (var right = ImRaii.Child("###LazyLootRight", Vector2.Zero, false))
+            {
+                if (right)
+                    DrawPage();
+            }
+        }
+    }
+
+    private void DrawSidebar()
+    {
+        DrawSidebarPanel();
+        DrawSidebarHeader();
+        Theme.GradientDivider();
+
+        // The nav list scrolls on its own, so the accent swatches stay pinned to the bottom
+        var footerHeight = Theme.Px(14f) + ImGui.GetStyle().ItemSpacing.Y * 4f + Theme.Px(1f);
+        using (ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, Vector2.Zero))
+        using (ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, new Vector2(0, Theme.Px(2f))))
+        using (ImRaii.Child("###LazyLootNav", new Vector2(0, -footerHeight), false))
+        {
+            var navWidth = ImGui.GetContentRegionAvail().X;
+            foreach (var page in NavEntries())
+            {
+                if (Widgets.NavItem($"###nav{page}", IconFor(page), NameOf(page), _page == page, navWidth))
+                    _page = page;
+            }
+
+            Widgets.DrawNavIndicator();
+        }
+
+        // A hairline above the swatches, fading out towards both edges
+        {
+            var p = ImGui.GetCursorScreenPos();
+            var w = ImGui.GetContentRegionAvail().X;
+            var edge = Theme.U32(Theme.BorderStrong with { W = 0f });
+            var mid = Theme.U32(Theme.BorderStrong);
+            var dl = ImGui.GetWindowDrawList();
+            dl.AddRectFilledMultiColor(p, p + new Vector2(w / 2f, Theme.Px(1f)), edge, mid, mid, edge);
+            dl.AddRectFilledMultiColor(p + new Vector2(w / 2f, 0), p + new Vector2(w, Theme.Px(1f)), mid, edge,
+                edge, mid);
+            ImGui.Dummy(new Vector2(w, Theme.Px(1f)));
+        }
+
+        DrawAccentSwatches();
+    }
+
+    private void DrawPage()
+    {
+        Widgets.PageHeader(IconFor(_page), NameOf(_page), IntroFor(_page));
+        switch (_page)
+        {
+            case Page.Rolling:
+                DrawRolling();
+                break;
+            case Page.Fulf:
+                DrawFulf();
+                break;
+            case Page.Output:
+                DrawOutput();
+                break;
+            case Page.Restrictions:
+                DrawUserRestrictionEverywhere();
+                break;
+            case Page.ItemRules:
+                DrawUserRestrictionItems();
+                break;
+            case Page.DutyRules:
+                DrawUserRestrictionDuties();
+                break;
+            case Page.Diagnostics:
+                DrawDiagnostics();
+                break;
+            case Page.About:
+                // PunishLib centres its lines from the window's left edge, ignoring padding, so the
+                // card has no side padding and the top and bottom space is added by hand.
+                using (Widgets.Card("about", 0f))
+                {
+                    ImGui.Dummy(new Vector2(0, Theme.Px(Theme.Space.Lg)));
+                    AboutTab.Draw("LazyLoot");
+                    ImGui.Dummy(new Vector2(0, Theme.Px(Theme.Space.Lg)));
+                }
+
+                break;
+            case Page.Debug:
+                DrawDebug();
+                break;
+        }
+    }
+
+    private static string? IntroFor(Page page) => page switch
+    {
+        Page.Rolling => "Roll on everything in the loot window with a single command.",
+        Page.Fulf => "Fancy Ultimate Lazy Feature: set it and forget it.",
+        Page.Output => "How LazyLoot tells you what it rolled.",
+        Page.Restrictions => "Rules that apply to every item, tradeable or not.",
+        Page.ItemRules => "Fixed rolls for specific items.",
+        Page.DutyRules => "Fixed rolls for everything that drops in specific duties.",
+        Page.Diagnostics => "Tools for working out why LazyLoot made a decision.",
+        _ => null,
+    };
+
+    #region Small helpers
+
+    private static void MutedTextWrapped(string text)
+    {
+        ImGui.PushStyleColor(ImGuiCol.Text, Theme.TextMuted);
+        ImGui.TextWrapped(text);
+        ImGui.PopStyleColor();
+    }
+
+    /// <summary>A warning line: an icon plus text in the warning colour, so colour isn't the only signal.</summary>
+    private static void WarningText(string text)
+    {
+        using (ImRaii.PushFont(UiBuilder.IconFont))
+        using (ImRaii.PushColor(ImGuiCol.Text, Theme.Warning))
+            ImGui.TextUnformatted(FontAwesomeIcon.ExclamationTriangle.ToIconString());
+        ImGui.SameLine(0, Theme.Px(Theme.Space.Sm));
+        using (ImRaii.PushColor(ImGuiCol.Text, Theme.Warning))
+            ImGui.TextWrapped(text);
+    }
+
+    /// <summary>An Enabled/Disabled badge, vertically centred against a frame-height row.</summary>
+    private static void StatusBadge(bool enabled)
+    {
+        ImGui.SameLine(0, Theme.Px(Theme.Space.Sm));
+        ImGui.SetCursorPosY(ImGui.GetCursorPosY() +
+                            (ImGui.GetFrameHeight() - ImGui.GetTextLineHeight() - Theme.Px(4f)) / 2f);
+        if (enabled)
+            Widgets.Badge("Enabled", Theme.Success);
+        else
+            Widgets.Badge("Disabled", Theme.TextMuted);
+    }
+
+    /// <summary>A table of slash commands: the command as a click-to-copy badge, its description beside it.</summary>
+    private static void CommandTable(string id, params (string Command, string Description)[] rows)
+    {
+        var commandWidth = rows.Max(r => Widgets.BadgeWidth(r.Command)) + Theme.Px(Theme.Space.Md);
+        // Room between rows so one command's badge never touches the next
+        using var padding = ImRaii.PushStyle(ImGuiStyleVar.CellPadding,
+            new Vector2(Theme.Px(Theme.Space.Xs), Theme.Px(Theme.Space.Xs)));
+        using var table = ImRaii.Table(id, 2, ImGuiTableFlags.NoSavedSettings);
+        if (!table) return;
+        ImGui.TableSetupColumn("Command", ImGuiTableColumnFlags.WidthFixed, commandWidth);
+        ImGui.TableSetupColumn("Description", ImGuiTableColumnFlags.WidthStretch);
+        foreach (var (command, description) in rows)
+        {
+            ImGui.TableNextRow();
+            ImGui.TableNextColumn();
+            Widgets.Badge(command);
+            if (ImGui.IsItemHovered())
+            {
+                ImGui.SetMouseCursor(ImGuiMouseCursor.Hand);
+                ImGui.SetTooltip("Click to copy");
+                if (ImGui.IsItemClicked()) ImGui.SetClipboardText(command);
+            }
+
+            ImGui.TableNextColumn();
+            MutedTextWrapped(description);
+        }
+    }
+
+    private static void CenterInColumn(float width)
+    {
+        ImGui.SetCursorPosX(ImGui.GetCursorPosX() + MathF.Max(0f, (ImGui.GetColumnWidth() - width) * 0.5f));
+    }
+
+    private static float ToggleWidth => ImGui.GetFrameHeight() * 0.8f * 1.8f;
+
+    #endregion
 
     private static IDalamudTextureWrap? GetItemIcon(uint id)
     {
@@ -118,23 +585,31 @@ public class ConfigUi : Window, IDisposable
 
     private unsafe void DrawDebug()
     {
-        if (ImGui.CollapsingHeader("Is Item Unlocked?"))
+        using (var card = Widgets.CollapsibleCard("debugUnlocked", FontAwesomeIcon.Unlock, "Is Item Unlocked?"))
         {
-            ImGui.InputInt("Debug Value Tester", ref _debugValue);
-            ImGui.Text($"Is Unlocked: {Roller.IsItemUnlocked((uint)_debugValue)}");
+            if (card.Open)
+            {
+                ImGui.SetNextItemWidth(Theme.Px(160f));
+                ImGui.InputInt("Debug Value Tester", ref _debugValue);
+                ImGui.TextUnformatted($"Is Unlocked: {Roller.IsItemUnlocked((uint)_debugValue)}");
+            }
         }
 
-        if (ImGui.CollapsingHeader("Loot"))
+        using (var card = Widgets.CollapsibleCard("debugLoot", FontAwesomeIcon.Box, "Loot"))
         {
-            var loot = Loot.Instance();
-            if (loot != null)
+            if (card.Open)
             {
-                foreach (var item in loot->Items)
+                var loot = Loot.Instance();
+                if (loot != null)
                 {
-                    if (item.ItemId == 0) continue;
-                    var casted = (DebugLootItem*)&item;
-                    ImGui.PushID($"{casted->ItemId}");
-                    Dalamud.Utility.Util.ShowStruct(casted);
+                    foreach (var item in loot->Items)
+                    {
+                        if (item.ItemId == 0) continue;
+                        var casted = (DebugLootItem*)&item;
+                        ImGui.PushID($"{casted->ItemId}");
+                        Dalamud.Utility.Util.ShowStruct(casted);
+                        ImGui.PopID();
+                    }
                 }
             }
         }
@@ -158,61 +633,47 @@ public class ConfigUi : Window, IDisposable
         //}
     }
 
-    private void DrawDiagnostics()
+    private static void DrawDiagnostics()
     {
-        ImGuiEx.LineCentered("DiagnosticsLabel", () => ImGuiEx.TextUnderlined("Diagnostics & Troubleshooting"));
+        using var card = Widgets.Card("diagnostics");
+        Widgets.SectionHeader(FontAwesomeIcon.Stethoscope, "Diagnostics & Troubleshooting");
 
-        if (ImGui.Checkbox("Diagnostics Mode", ref LazyLoot.Config.DiagnosticsMode))
+        if (Widgets.ToggleSwitchLabeled("Diagnostics Mode", ref LazyLoot.Config.DiagnosticsMode))
             LazyLoot.Config.Save();
 
-        ImGuiComponents.HelpMarker(
+        Widgets.HelpMarker(
             "Outputs additional messages to chat whenever an item is passed, with reasons. This is useful for helping to diagnose issues with the developers or for understanding why LazyLoot makes decisions to pass on items.\r\n\r\nThese messages will only be displayed to you, nobody else in-game can see them.");
 
-        if (ImGui.Checkbox("Don't pass on items that fail to roll.", ref LazyLoot.Config.NoPassEmergency))
+        if (Widgets.ToggleSwitchLabeled("Don't pass on items that fail to roll.", ref LazyLoot.Config.NoPassEmergency))
             LazyLoot.Config.Save();
 
-        ImGuiComponents.HelpMarker(
+        Widgets.HelpMarker(
             "Normally LazyLoot will pass on items that fail to roll. Enabling this option will prevent it from passing in those situations. Be warned there could be weird side effects doing this and should only be used if you're running into issues with emergency passing appearing.");
     }
 
-    public override void OnClose()
+    private static void DrawRolling()
     {
-        LazyLoot.Config.Save();
-        base.OnClose();
-    }
-
-    private static void DrawFeatures()
-    {
-        ImGuiEx.LineCentered("FeaturesLabel", () => ImGuiEx.TextUnderlined("LazyLoot Rolling Commands"));
-        ImGui.Columns(2, ImU8String.Empty, false);
-        ImGui.SetColumnWidth(0, 80);
-        ImGui.Text("/lazy need");
-        ImGui.NextColumn();
-        ImGui.Text("Roll need for everything. If impossible, roll greed (or pass if greed is impossible).");
-        ImGui.NextColumn();
-        ImGui.Text("/lazy greed");
-        ImGui.NextColumn();
-        ImGui.Text("Roll greed for everything. If impossible, roll pass.");
-        ImGui.NextColumn();
-        ImGui.Text("/lazy pass");
-        ImGui.NextColumn();
-        ImGui.Text("Pass on things you haven't rolled for yet.");
-        ImGui.NextColumn();
-        ImGui.Columns(1);
-    }
-
-    private static void DrawRollingDelay()
-    {
-        ImGuiEx.LineCentered("RollingDelayLabel", () => ImGuiEx.TextUnderlined("Rolling Command Delay"));
-        ImGui.SetNextItemWidth(100);
-
-        if (ImGui.DragFloatRange2("Rolling delay between items", ref LazyLoot.Config.MinRollDelayInSeconds,
-                ref LazyLoot.Config.MaxRollDelayInSeconds, 0.1f))
+        using (Widgets.Card("rollingCommands"))
         {
-            LazyLoot.Config.MinRollDelayInSeconds = Math.Max(LazyLoot.Config.MinRollDelayInSeconds, 0.5f);
+            Widgets.SectionHeader(FontAwesomeIcon.Terminal, "LazyLoot Rolling Commands");
+            CommandTable("RollingCommands",
+                ("/lazy need", "Roll need for everything. If impossible, roll greed (or pass if greed is impossible)."),
+                ("/lazy greed", "Roll greed for everything. If impossible, roll pass."),
+                ("/lazy pass", "Pass on things you haven't rolled for yet."));
+        }
 
-            LazyLoot.Config.MaxRollDelayInSeconds = Math.Max(LazyLoot.Config.MaxRollDelayInSeconds,
-                LazyLoot.Config.MinRollDelayInSeconds + 0.1f);
+        using (Widgets.Card("rollingDelay"))
+        {
+            Widgets.SectionHeader(FontAwesomeIcon.Stopwatch, "Rolling Command Delay");
+            ImGui.SetNextItemWidth(Theme.Px(160f));
+            if (ImGui.DragFloatRange2("Rolling delay between items", ref LazyLoot.Config.MinRollDelayInSeconds,
+                    ref LazyLoot.Config.MaxRollDelayInSeconds, 0.1f))
+            {
+                LazyLoot.Config.MinRollDelayInSeconds = Math.Max(LazyLoot.Config.MinRollDelayInSeconds, 0.5f);
+
+                LazyLoot.Config.MaxRollDelayInSeconds = Math.Max(LazyLoot.Config.MaxRollDelayInSeconds,
+                    LazyLoot.Config.MinRollDelayInSeconds + 0.1f);
+            }
         }
     }
 
@@ -220,148 +681,158 @@ public class ConfigUi : Window, IDisposable
     {
         if (!parentRestriction) return;
         ImGui.PushID(id);
-        ImGui.Indent(20f);
-        ImGui.Checkbox(
-            "Only Untradeables",
-            ref thisRestriction);
-        ImGui.Unindent(20f);
+        var indent = ToggleWidth + Theme.Px(Theme.Space.Sm);
+        ImGui.Indent(indent);
+        Widgets.ToggleSwitchLabeled("Only Untradeables", ref thisRestriction);
+        ImGui.Unindent(indent);
         ImGui.PopID();
     }
 
     private static void DrawUserRestrictionEverywhere()
     {
-        ImGui.TextWrapped("Settings in this page will apply to every single item, even if they are tradeable or not.");
-        ImGui.Separator();
-        ImGui.Checkbox("Pass on items with an item level below",
-            ref LazyLoot.Config.RestrictionIgnoreItemLevelBelow);
-        ImGui.SameLine();
-        ImGui.SetNextItemWidth(50);
-        ImGui.DragInt("###RestrictionIgnoreItemLevelBelowValue",
-            ref LazyLoot.Config.RestrictionIgnoreItemLevelBelowValue);
-        if (LazyLoot.Config.RestrictionIgnoreItemLevelBelowValue < 0)
-            LazyLoot.Config.RestrictionIgnoreItemLevelBelowValue = 0;
-
-        Utils.CheckboxTextWrapped(
-            "Pass on all items already unlocked. (Triple Triad Cards, Orchestrions, Faded Copies, Minions, Mounts, Emotes, Hairstyles)",
-            ref LazyLoot.Config.RestrictionIgnoreItemUnlocked);
-
-        if (!LazyLoot.Config.RestrictionIgnoreItemUnlocked)
+        using (Widgets.Card("restrictUnlockables"))
         {
-            ImGui.Checkbox("Pass on unlocked Mounts.", ref LazyLoot.Config.RestrictionIgnoreMounts);
-            DrawOnlyUntradeableCheckbox(
-                "RestrictionMountsOnlyUntradeables",
-                ref LazyLoot.Config.RestrictionIgnoreMounts,
-                ref LazyLoot.Config.RestrictionMountsOnlyUntradeables
-            );
+            Widgets.SectionHeader(FontAwesomeIcon.Unlock, "Unlockables");
 
-            ImGui.Checkbox("Pass on unlocked Minions.", ref LazyLoot.Config.RestrictionIgnoreMinions);
-            DrawOnlyUntradeableCheckbox(
-                "RestrictionMinionsOnlyUntradeables",
-                ref LazyLoot.Config.RestrictionIgnoreMinions,
-                ref LazyLoot.Config.RestrictionMinionsOnlyUntradeables
-            );
+            Widgets.ToggleSwitchLabeled(
+                "Pass on all items already unlocked. (Triple Triad Cards, Orchestrions, Faded Copies, Minions, Mounts, Emotes, Hairstyles)",
+                ref LazyLoot.Config.RestrictionIgnoreItemUnlocked, wrap: true);
 
-            ImGui.Checkbox("Pass on unlocked Bardings.", ref LazyLoot.Config.RestrictionIgnoreBardings);
-            DrawOnlyUntradeableCheckbox(
-                "RestrictionBardingsOnlyUntradeables",
-                ref LazyLoot.Config.RestrictionIgnoreBardings,
-                ref LazyLoot.Config.RestrictionBardingsOnlyUntradeables
-            );
+            if (!LazyLoot.Config.RestrictionIgnoreItemUnlocked)
+            {
+                Widgets.ToggleSwitchLabeled("Pass on unlocked Mounts.", ref LazyLoot.Config.RestrictionIgnoreMounts);
+                DrawOnlyUntradeableCheckbox(
+                    "RestrictionMountsOnlyUntradeables",
+                    ref LazyLoot.Config.RestrictionIgnoreMounts,
+                    ref LazyLoot.Config.RestrictionMountsOnlyUntradeables
+                );
 
-            ImGui.Checkbox("Pass on unlocked Triple Triad cards.",
-                ref LazyLoot.Config.RestrictionIgnoreTripleTriadCards);
-            DrawOnlyUntradeableCheckbox(
-                "RestrictionTripleTriadCardsOnlyUntradeables",
-                ref LazyLoot.Config.RestrictionIgnoreTripleTriadCards,
-                ref LazyLoot.Config.RestrictionTripleTriadCardsOnlyUntradeables
-            );
+                Widgets.ToggleSwitchLabeled("Pass on unlocked Minions.", ref LazyLoot.Config.RestrictionIgnoreMinions);
+                DrawOnlyUntradeableCheckbox(
+                    "RestrictionMinionsOnlyUntradeables",
+                    ref LazyLoot.Config.RestrictionIgnoreMinions,
+                    ref LazyLoot.Config.RestrictionMinionsOnlyUntradeables
+                );
 
-            ImGui.Checkbox("Pass on unlocked Emotes and Hairstyle.",
-                ref LazyLoot.Config.RestrictionIgnoreEmoteHairstyle);
-            DrawOnlyUntradeableCheckbox(
-                "RestrictionEmoteHairstyleOnlyUntradeables",
-                ref LazyLoot.Config.RestrictionIgnoreEmoteHairstyle,
-                ref LazyLoot.Config.RestrictionEmoteHairstyleOnlyUntradeables
-            );
+                Widgets.ToggleSwitchLabeled("Pass on unlocked Bardings.", ref LazyLoot.Config.RestrictionIgnoreBardings);
+                DrawOnlyUntradeableCheckbox(
+                    "RestrictionBardingsOnlyUntradeables",
+                    ref LazyLoot.Config.RestrictionIgnoreBardings,
+                    ref LazyLoot.Config.RestrictionBardingsOnlyUntradeables
+                );
 
-            ImGui.Checkbox("Pass on unlocked Orchestrion Rolls.",
-                ref LazyLoot.Config.RestrictionIgnoreOrchestrionRolls);
-            DrawOnlyUntradeableCheckbox(
-                "RestrictionOrchestrionRollsOnlyUntradeables",
-                ref LazyLoot.Config.RestrictionIgnoreOrchestrionRolls,
-                ref LazyLoot.Config.RestrictionOrchestrionRollsOnlyUntradeables
-            );
+                Widgets.ToggleSwitchLabeled("Pass on unlocked Triple Triad cards.",
+                    ref LazyLoot.Config.RestrictionIgnoreTripleTriadCards);
+                DrawOnlyUntradeableCheckbox(
+                    "RestrictionTripleTriadCardsOnlyUntradeables",
+                    ref LazyLoot.Config.RestrictionIgnoreTripleTriadCards,
+                    ref LazyLoot.Config.RestrictionTripleTriadCardsOnlyUntradeables
+                );
 
-            ImGui.Checkbox("Pass on unlocked Faded Copies.", ref LazyLoot.Config.RestrictionIgnoreFadedCopy);
+                Widgets.ToggleSwitchLabeled("Pass on unlocked Emotes and Hairstyle.",
+                    ref LazyLoot.Config.RestrictionIgnoreEmoteHairstyle);
+                DrawOnlyUntradeableCheckbox(
+                    "RestrictionEmoteHairstyleOnlyUntradeables",
+                    ref LazyLoot.Config.RestrictionIgnoreEmoteHairstyle,
+                    ref LazyLoot.Config.RestrictionEmoteHairstyleOnlyUntradeables
+                );
+
+                Widgets.ToggleSwitchLabeled("Pass on unlocked Orchestrion Rolls.",
+                    ref LazyLoot.Config.RestrictionIgnoreOrchestrionRolls);
+                DrawOnlyUntradeableCheckbox(
+                    "RestrictionOrchestrionRollsOnlyUntradeables",
+                    ref LazyLoot.Config.RestrictionIgnoreOrchestrionRolls,
+                    ref LazyLoot.Config.RestrictionOrchestrionRollsOnlyUntradeables
+                );
+
+                Widgets.ToggleSwitchLabeled("Pass on unlocked Faded Copies.",
+                    ref LazyLoot.Config.RestrictionIgnoreFadedCopy);
+                DrawOnlyUntradeableCheckbox(
+                    "RestrictionFadedCopyOnlyUntradeables",
+                    ref LazyLoot.Config.RestrictionIgnoreFadedCopy,
+                    ref LazyLoot.Config.RestrictionFadedCopyOnlyUntradeables
+                );
+            }
+
             DrawOnlyUntradeableCheckbox(
-                "RestrictionFadedCopyOnlyUntradeables",
-                ref LazyLoot.Config.RestrictionIgnoreFadedCopy,
-                ref LazyLoot.Config.RestrictionFadedCopyOnlyUntradeables
+                "RestrictionAllUnlockablesOnlyUntradeables",
+                ref LazyLoot.Config.RestrictionIgnoreItemUnlocked,
+                ref LazyLoot.Config.RestrictionAllUnlockablesOnlyUntradeables
             );
         }
 
-        DrawOnlyUntradeableCheckbox(
-            "RestrictionAllUnlockablesOnlyUntradeables",
-            ref LazyLoot.Config.RestrictionIgnoreItemUnlocked,
-            ref LazyLoot.Config.RestrictionAllUnlockablesOnlyUntradeables
-        );
+        using (Widgets.Card("restrictGear"))
+        {
+            Widgets.SectionHeader(FontAwesomeIcon.Shield, "Gear & Item Level");
 
-        ImGui.Checkbox("Pass on items I can't use with current job.",
-            ref LazyLoot.Config.RestrictionOtherJobItems);
+            Widgets.ToggleSwitchLabeled("Pass on items with an item level below",
+                ref LazyLoot.Config.RestrictionIgnoreItemLevelBelow);
+            ImGui.SameLine();
+            ImGui.SetNextItemWidth(Theme.Px(60f));
+            ImGui.DragInt("###RestrictionIgnoreItemLevelBelowValue",
+                ref LazyLoot.Config.RestrictionIgnoreItemLevelBelowValue);
+            if (LazyLoot.Config.RestrictionIgnoreItemLevelBelowValue < 0)
+                LazyLoot.Config.RestrictionIgnoreItemLevelBelowValue = 0;
 
-        ImGui.Checkbox("Don't roll on items or duties with a weekly lockout.",
-            ref LazyLoot.Config.RestrictionWeeklyLockoutItems);
+            Widgets.ToggleSwitchLabeled("Pass on items I can't use with current job.",
+                ref LazyLoot.Config.RestrictionOtherJobItems);
 
-        ImGui.Checkbox("###RestrictionWeeklyLockoutItems", ref LazyLoot.Config.RestrictionLootLowerThanJobIlvl);
-        ImGui.SameLine();
-        ImGui.Text("Roll");
-        ImGui.SameLine();
-        ImGui.SetNextItemWidth(80);
-        ImGui.Combo("###RestrictionLootLowerThanJobIlvlRollState",
-            ref LazyLoot.Config.RestrictionLootLowerThanJobIlvlRollState, new[] { "Greed", "Pass" }, 2);
-        ImGui.SameLine();
-        ImGui.Text("on items that are");
-        ImGui.SetNextItemWidth(50);
-        ImGui.SameLine();
-        ImGui.DragInt("###RestrictionLootLowerThanJobIlvlTreshold",
-            ref LazyLoot.Config.RestrictionLootLowerThanJobIlvlTreshold);
-        if (LazyLoot.Config.RestrictionLootLowerThanJobIlvlTreshold < 0)
-            LazyLoot.Config.RestrictionLootLowerThanJobIlvlTreshold = 0;
-        ImGui.SameLine();
-        ImGui.Text($"item levels lower than your current job item level (\u2605 {Utils.GetPlayerIlevel()}).");
-        ImGuiComponents.HelpMarker("This setting will only apply to gear you can need on.");
+            Widgets.ToggleSwitch("###RestrictionWeeklyLockoutItems", ref LazyLoot.Config.RestrictionLootLowerThanJobIlvl);
+            ImGui.SameLine();
+            ImGui.AlignTextToFramePadding();
+            ImGui.TextUnformatted("Roll");
+            ImGui.SameLine();
+            ImGui.SetNextItemWidth(Theme.Px(80f));
+            ImGui.Combo("###RestrictionLootLowerThanJobIlvlRollState",
+                ref LazyLoot.Config.RestrictionLootLowerThanJobIlvlRollState, new[] { "Greed", "Pass" }, 2);
+            ImGui.SameLine();
+            ImGui.TextUnformatted("on items that are");
+            ImGui.SameLine();
+            ImGui.SetNextItemWidth(Theme.Px(60f));
+            ImGui.DragInt("###RestrictionLootLowerThanJobIlvlTreshold",
+                ref LazyLoot.Config.RestrictionLootLowerThanJobIlvlTreshold);
+            if (LazyLoot.Config.RestrictionLootLowerThanJobIlvlTreshold < 0)
+                LazyLoot.Config.RestrictionLootLowerThanJobIlvlTreshold = 0;
+            ImGui.SameLine();
+            ImGui.TextWrapped(
+                $"item levels lower than your current job item level (★ {Utils.GetPlayerIlevel()}).");
+            Widgets.HelpMarker("This setting will only apply to gear you can need on.");
 
-        ImGui.Checkbox("###RestrictionLootIsJobUpgrade", ref LazyLoot.Config.RestrictionLootIsJobUpgrade);
-        ImGui.SameLine();
-        ImGui.Text("Roll");
-        ImGui.SameLine();
-        ImGui.SetNextItemWidth(80);
-        ImGui.Combo("###RestrictionLootIsJobUpgradeRollState",
-            ref LazyLoot.Config.RestrictionLootIsJobUpgradeRollState,
-            new[] { "Greed", "Pass" }, 2);
-        ImGui.SameLine();
-        ImGui.Text("on items if the current equipped item of the same type has a higher item level.");
-        ImGuiComponents.HelpMarker("This setting will only apply to gear you can need on.");
+            Widgets.ToggleSwitch("###RestrictionLootIsJobUpgrade", ref LazyLoot.Config.RestrictionLootIsJobUpgrade);
+            ImGui.SameLine();
+            ImGui.AlignTextToFramePadding();
+            ImGui.TextUnformatted("Roll");
+            ImGui.SameLine();
+            ImGui.SetNextItemWidth(Theme.Px(80f));
+            ImGui.Combo("###RestrictionLootIsJobUpgradeRollState",
+                ref LazyLoot.Config.RestrictionLootIsJobUpgradeRollState,
+                new[] { "Greed", "Pass" }, 2);
+            ImGui.SameLine();
+            ImGui.TextWrapped("on items if the current equipped item of the same type has a higher item level.");
+            Widgets.HelpMarker("This setting will only apply to gear you can need on.");
 
-        ImGui.Checkbox("###RestrictionSeals", ref LazyLoot.Config.RestrictionSeals);
-        ImGui.SameLine();
-        ImGui.Text("Pass on items with an expert delivery seal value of less than");
-        ImGui.SameLine();
-        ImGui.SetNextItemWidth(100);
-        ImGui.DragInt("###RestrictionSealsAmnt", ref LazyLoot.Config.RestrictionSealsAmnt);
-        ImGui.SameLine();
-        ImGui.Text($"(item level {Roller.ConvertSealsToIlvl(LazyLoot.Config.RestrictionSealsAmnt)} and below)");
-        ImGuiComponents.HelpMarker(
-            "This setting will only apply to gear able to be turned in for expert delivery.");
+            Widgets.ToggleSwitch("###RestrictionSeals", ref LazyLoot.Config.RestrictionSeals);
+            ImGui.SameLine();
+            ImGui.AlignTextToFramePadding();
+            ImGui.TextUnformatted("Pass on items with an expert delivery seal value of less than");
+            ImGui.SameLine();
+            ImGui.SetNextItemWidth(Theme.Px(100f));
+            ImGui.DragInt("###RestrictionSealsAmnt", ref LazyLoot.Config.RestrictionSealsAmnt);
+            ImGui.SameLine();
+            ImGui.TextWrapped(
+                $"(item level {Roller.ConvertSealsToIlvl(LazyLoot.Config.RestrictionSealsAmnt)} and below)");
+            Widgets.HelpMarker("This setting will only apply to gear able to be turned in for expert delivery.");
 
-        ImGui.Checkbox("###NeverPassGlam", ref LazyLoot.Config.NeverPassGlam);
-        ImGui.SameLine();
-        ImGui.TextWrapped("Never pass on glamour items (Items that have an item and iLvl of 1)");
-    }
+            Widgets.ToggleSwitchLabeled("Never pass on glamour items (Items that have an item and iLvl of 1)###NeverPassGlam",
+                ref LazyLoot.Config.NeverPassGlam, wrap: true);
+        }
 
-    private static void CenterText()
-    {
-        ImGui.SetCursorPosX(ImGui.GetCursorPosX() + (ImGui.GetColumnWidth() - ImGui.GetFrameHeight()) * 0.5f);
+        using (Widgets.Card("restrictLockout"))
+        {
+            Widgets.SectionHeader(FontAwesomeIcon.CalendarWeek, "Weekly Lockouts");
+            Widgets.ToggleSwitchLabeled("Don't roll on items or duties with a weekly lockout.",
+                ref LazyLoot.Config.RestrictionWeeklyLockoutItems);
+        }
     }
 
     private static ImTextureID GetDutyIcon(ContentFinderCondition duty)
@@ -379,141 +850,122 @@ public class ConfigUi : Window, IDisposable
         return itemIcon?.Handle ?? default;
     }
 
-    private static void DrawUserRestrictionItems()
+    /// <summary>A card shown in place of an empty rule list.</summary>
+    private static void EmptyState(string id, string title, string hint)
     {
-        ImGui.Dummy(new Vector2(0, 6));
-        ImGuiEx.LineCentered("ItemRestrictionWarning",
-            () =>
-            {
-                ImGui.PushStyleColor(ImGuiCol.Text, ImGuiColors.DalamudYellow);
-                ImGui.TextWrapped("These rules override any other restriction settings, but the weekly lockout.");
-                ImGui.PopStyleColor();
-            });
-        ImGui.Dummy(new Vector2(0, 6));
-        ImGui.Separator();
-        ImGui.Dummy(new Vector2(0, 6));
-        
-        var items = LazyLoot.Config.Restrictions.Items;
+        using var card = Widgets.Card(id);
+        ImGuiEx.TextCentered(title);
+        ImGui.PushStyleColor(ImGuiCol.Text, Theme.TextMuted);
+        ImGuiEx.TextCentered(hint);
+        ImGui.PopStyleColor();
+    }
 
-        if (items.Count == 0)
+    /// <summary>
+    ///     The shared table for item and duty rules: an enabled toggle, an icon, the name, one radio per roll,
+    ///     and a remove button. Returns after a row is removed, since the list has changed.
+    /// </summary>
+    private static void DrawRuleTable(string id, string iconHeader, List<CustomRestriction> rules,
+        Func<CustomRestriction, (ImTextureID Icon, string Name, string? IconTooltip)> describe)
+    {
+        var rollWidth = Theme.Px(54f);
+        using var table = ImRaii.Table(id, 8,
+            ImGuiTableFlags.BordersInnerH | ImGuiTableFlags.BordersOuter | ImGuiTableFlags.RowBg |
+            ImGuiTableFlags.PadOuterX);
+        if (!table) return;
+
+        ImGui.TableSetupColumn("Enabled", ImGuiTableColumnFlags.WidthFixed, Theme.Px(60f));
+        ImGui.TableSetupColumn(iconHeader, ImGuiTableColumnFlags.WidthFixed, Theme.Px(36f));
+        ImGui.TableSetupColumn("Name", ImGuiTableColumnFlags.WidthStretch);
+        ImGui.TableSetupColumn("Need", ImGuiTableColumnFlags.WidthFixed, rollWidth);
+        ImGui.TableSetupColumn("Greed", ImGuiTableColumnFlags.WidthFixed, rollWidth);
+        ImGui.TableSetupColumn("Pass", ImGuiTableColumnFlags.WidthFixed, rollWidth);
+        ImGui.TableSetupColumn("Nothing", ImGuiTableColumnFlags.WidthFixed, rollWidth);
+        ImGui.TableSetupColumn("", ImGuiTableColumnFlags.WidthFixed, Theme.Px(70f));
+        ImGui.TableHeadersRow();
+
+        var iconSize = Theme.Row(24f, ImGui.GetFrameHeight());
+        for (var i = 0; i < rules.Count; i++)
         {
-            ImGui.Dummy(new Vector2(0, 6));
-            ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(14, 12));
-            if (ImGui.BeginChild("##UserRestrictionEmptyState", new Vector2(-1, 60), true,
-                    ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse))
+            var rule = rules[i];
+            var (icon, name, iconTooltip) = describe(rule);
+            ImGui.TableNextRow(ImGuiTableRowFlags.None, iconSize + Theme.Px(Theme.Space.Xs));
+            using var ruleId = ImRaii.PushId((int)rule.Id);
+
+            ImGui.TableNextColumn();
+            ImGui.SetCursorPosY(ImGui.GetCursorPosY() + (iconSize - ImGui.GetFrameHeight()) / 2f + Theme.Px(2f));
+            CenterInColumn(ToggleWidth);
+            var enabled = rule.Enabled;
+            if (Widgets.ToggleSwitch("##enabled", ref enabled))
             {
-                ImGuiEx.TextCentered("No items added.");
-                ImGuiEx.TextCentered("Click the Add item below to start adding items.");
-                ImGui.EndChild();
+                rule.Enabled = enabled;
+                LazyLoot.Config.Save();
             }
 
-            ImGui.PopStyleVar();
-            ImGui.Dummy(new Vector2(0, 6));
-        }
-        else
-        {
-            if (ImGui.BeginTable("UserRestrictionItemsTable", 8, ImGuiTableFlags.Borders))
+            ImGui.TableNextColumn();
+            ImGui.SetCursorPosY(ImGui.GetCursorPosY() + Theme.Px(2f));
+            CenterInColumn(iconSize);
+            if (icon != default)
+                ImGui.Image(icon, new Vector2(iconSize));
+            else
+                ImGui.Dummy(new Vector2(iconSize));
+            if (iconTooltip != null && ImGui.IsItemHovered())
+                ImGui.SetTooltip(iconTooltip);
+
+            ImGui.TableNextColumn();
+            ImGui.SetCursorPosY(ImGui.GetCursorPosY() + (iconSize - ImGui.GetTextLineHeight()) / 2f + Theme.Px(2f));
+            ImGui.TextUnformatted(name);
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip(name);
+
+            foreach (var (roll, label) in new[]
+                     {
+                         (RollResult.Needed, "Need"), (RollResult.Greeded, "Greed"), (RollResult.Passed, "Pass"),
+                         (RollResult.UnAwarded, "Nothing")
+                     })
             {
-                ImGui.TableSetupColumn("Enabled", ImGuiTableColumnFlags.WidthFixed, 50f);
-                ImGui.TableSetupColumn("Icon", ImGuiTableColumnFlags.WidthFixed, 32f);
-                ImGui.TableSetupColumn("Name", ImGuiTableColumnFlags.WidthStretch);
-                ImGui.TableSetupColumn("Need", ImGuiTableColumnFlags.WidthFixed, 50f);
-                ImGui.TableSetupColumn("Greed", ImGuiTableColumnFlags.WidthFixed, 50f);
-                ImGui.TableSetupColumn("Pass", ImGuiTableColumnFlags.WidthFixed, 50f);
-                ImGui.TableSetupColumn("Nothing", ImGuiTableColumnFlags.WidthFixed, 50f);
-                ImGui.TableSetupColumn("", ImGuiTableColumnFlags.WidthFixed, 60f);
-                ImGui.TableHeadersRow();
-
-                for (var i = 0; i < items.Count; i++)
+                ImGui.TableNextColumn();
+                ImGui.SetCursorPosY(ImGui.GetCursorPosY() + (iconSize - ImGui.GetFrameHeight()) / 2f + Theme.Px(2f));
+                CenterInColumn(ImGui.GetFrameHeight());
+                if (ImGui.RadioButton($"##{label}", rule.RollRule == roll))
                 {
-                    var item = items[i];
-                    var restrictedItem = Svc.Data.GetExcelSheet<Item>().GetRow(item.Id);
-                    ImGui.TableNextRow();
-                    ImGui.TableNextColumn();
-                    var enabled = item.Enabled;
-                    CenterText();
-                    if (ImGui.Checkbox($"##{item.Id}", ref enabled))
-                    {
-                        item.Enabled = enabled;
-                        LazyLoot.Config.Save();
-                    }
-
-                    ImGui.TableNextColumn();
-                    CenterText();
-
-                    var icon = GetItemIcon(restrictedItem.Icon);
-                    if (icon != null)
-                        ImGui.Image(icon.Handle, new Vector2(24, 24));
-                    else
-                        ImGui.Text("-");
-
-                    ImGui.TableNextColumn();
-                    ImGui.Text(restrictedItem.Name.ToString());
-                    if (ImGui.IsItemHovered())
-                        ImGui.SetTooltip(restrictedItem.Name.ToString());
-
-                    ImGui.TableNextColumn();
-                    CenterText();
-                    if (ImGui.RadioButton($"##need{item.Id}", item.RollRule == RollResult.Needed))
-                    {
-                        item.RollRule = RollResult.Needed;
-                        LazyLoot.Config.Save();
-                    }
-
-                    ImGui.TableNextColumn();
-                    CenterText();
-                    if (ImGui.RadioButton($"##greed{item.Id}", item.RollRule == RollResult.Greeded))
-                    {
-                        item.RollRule = RollResult.Greeded;
-                        LazyLoot.Config.Save();
-                    }
-
-                    ImGui.TableNextColumn();
-                    CenterText();
-                    if (ImGui.RadioButton($"##pass{item.Id}", item.RollRule == RollResult.Passed))
-                    {
-                        item.RollRule = RollResult.Passed;
-                        LazyLoot.Config.Save();
-                    }
-
-                    ImGui.TableNextColumn();
-                    CenterText();
-                    if (ImGui.RadioButton($"##doNothing{item.Id}", item.RollRule == RollResult.UnAwarded))
-                    {
-                        item.RollRule = RollResult.UnAwarded;
-                        LazyLoot.Config.Save();
-                    }
-
-                    ImGui.TableNextColumn();
-                    if (ImGui.Button($"Remove##{item.Id}"))
-                    {
-                        LazyLoot.Config.Restrictions.Items.RemoveAt(i);
-                        LazyLoot.Config.Save();
-                        break;
-                    }
+                    rule.RollRule = roll;
+                    LazyLoot.Config.Save();
                 }
 
-                ImGui.EndTable();
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip(label);
+            }
+
+            ImGui.TableNextColumn();
+            ImGui.SetCursorPosY(ImGui.GetCursorPosY() + (iconSize - ImGui.GetFrameHeight()) / 2f + Theme.Px(2f));
+            if (ImGui.Button("Remove"))
+            {
+                rules.RemoveAt(i);
+                LazyLoot.Config.Save();
+                break;
             }
         }
+    }
 
-        ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing, new Vector2(2, 0));
-        if (ImGui.Button("Export", new Vector2(60, 0)))
+    /// <summary>The Export / Import buttons for a rule list.</summary>
+    private static void DrawExportImport(List<CustomRestriction> rules, string what, string popupName)
+    {
+        if (ImGui.Button($"Export##{popupName}", new Vector2(Theme.Px(70f), 0)))
         {
-            var json = System.Text.Json.JsonSerializer.Serialize(LazyLoot.Config.Restrictions.Items);
+            var json = JsonSerializer.Serialize(rules);
             ImGui.SetClipboardText(json);
-            Notify.Success("Item Restrictions settings copied to clipboard!");
+            Notify.Success($"{what} Restrictions copied to clipboard!");
         }
 
-        ImGui.SameLine();
-        if (ImGui.Button("Import", new Vector2(60, 0)))
+        ImGui.SameLine(0, Theme.Px(Theme.Space.Xs));
+        if (ImGui.Button($"Import##{popupName}", new Vector2(Theme.Px(70f), 0)))
         {
             try
             {
-                bool userImported = ImportFromClipboard("import_item_confirmation");
+                var userImported = ImportFromClipboard(popupName);
                 if (!userImported)
                 {
-                    Notify.Error("Failed to import item restriction settings - invalid format");
+                    Notify.Error($"Failed to import {what.ToLowerInvariant()} restriction settings - invalid format");
                 }
             }
             catch (Exception e)
@@ -521,9 +973,84 @@ public class ConfigUi : Window, IDisposable
                 e.Log();
             }
         }
+    }
 
-        ImGui.SameLine();
-        
+    /// <summary>The confirmation popup for an import. Calls <paramref name="apply"/> when the player confirms.</summary>
+    private static void DrawImportConfirmation<T>(string popupName, string what, ExcelSheet<T> sheet,
+        Action<List<CustomRestriction>> apply) where T : struct, IExcelRow<T>
+    {
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(Theme.Px(Theme.Space.Md)));
+        if (ImGui.BeginPopup(popupName, ImGuiWindowFlags.AlwaysAutoResize))
+        {
+            if (!ValidateImport(sheet))
+            {
+                ImGui.CloseCurrentPopup();
+            }
+
+            ImGui.TextUnformatted(
+                $"Are you sure you want to replace your current {what.ToLowerInvariant()} restrictions configuration?");
+            WarningText("This action cannot be undone.");
+            ImGui.Spacing();
+
+            using (ImRaii.PushColor(ImGuiCol.Button, Theme.Success))
+            using (ImRaii.PushColor(ImGuiCol.ButtonHovered, Theme.Lerp(Theme.Success, Vector4.One, 0.12f)))
+            using (ImRaii.PushColor(ImGuiCol.Text, Theme.OnColour(Theme.Success)))
+            {
+                if (ImGui.Button("Yes, replace", new Vector2(Theme.Px(120f), 0)))
+                {
+                    if (_importedRestrictions != null)
+                    {
+                        apply(_importedRestrictions);
+                        LazyLoot.Config.Save();
+                        Notify.Success($"Imported {what} Restrictions successfully!");
+                    }
+
+                    ImGui.CloseCurrentPopup();
+                }
+            }
+
+            ImGui.SameLine();
+            using (ImRaii.PushColor(ImGuiCol.Button, Theme.Danger))
+            using (ImRaii.PushColor(ImGuiCol.ButtonHovered, Theme.Lerp(Theme.Danger, Vector4.One, 0.12f)))
+            using (ImRaii.PushColor(ImGuiCol.Text, Theme.OnColour(Theme.Danger)))
+            {
+                if (ImGui.Button("No, cancel", new Vector2(-1, 0)))
+                {
+                    ImGui.CloseCurrentPopup();
+                }
+            }
+
+            ImGui.EndPopup();
+        }
+
+        ImGui.PopStyleVar();
+    }
+
+    private static void DrawUserRestrictionItems()
+    {
+        WarningText("These rules override any other restriction settings, but the weekly lockout.");
+        ImGui.Spacing();
+
+        var items = LazyLoot.Config.Restrictions.Items;
+        if (items.Count == 0)
+        {
+            EmptyState("itemsEmpty", "No items added.", "Click Add item below to start adding items.");
+        }
+        else
+        {
+            var itemSheetForRows = Svc.Data.GetExcelSheet<Item>();
+            DrawRuleTable("UserRestrictionItemsTable", "Icon", items, rule =>
+            {
+                var item = itemSheetForRows.GetRow(rule.Id);
+                var icon = GetItemIcon(item.Icon);
+                return (icon?.Handle ?? default, item.Name.ToString(), null);
+            });
+        }
+
+        ImGui.Spacing();
+        DrawExportImport(LazyLoot.Config.Restrictions.Items, "Item", "import_item_confirmation");
+        ImGui.SameLine(0, Theme.Px(Theme.Space.Xs));
+
         var itemSheet = Svc.Data.GetExcelSheet<Item>();
         Utils.PopupListButton(
             buttonLabel: "Add item...",
@@ -551,18 +1078,19 @@ public class ConfigUi : Window, IDisposable
                 var icon = GetItemIcon(item.Icon);
                 if (icon != null)
                 {
-                    ImGui.Image(icon.Handle, new Vector2(16, 16));
+                    ImGui.Image(icon.Handle, new Vector2(16, 16) * ImGuiHelpers.GlobalScale);
                     ImGui.SameLine();
                 }
+
                 if (ImGui.IsItemHovered())
                     ImGui.SetTooltip(item.Name.ToString());
                 ImGui.SameLine();
             },
-            onSelect: duty =>
+            onSelect: item =>
             {
                 LazyLoot.Config.Restrictions.Items.Add(new CustomRestriction
                 {
-                    Id = duty.RowId,
+                    Id = item.RowId,
                     Enabled = true,
                     RollRule = RollResult.UnAwarded
                 });
@@ -570,43 +1098,8 @@ public class ConfigUi : Window, IDisposable
             }
         );
 
-        ImGui.PopStyleVar();
-        
-
-        if (ImGui.BeginPopup("import_item_confirmation", ImGuiWindowFlags.AlwaysAutoResize))
-        {
-            bool validation = ValidateImport(itemSheet);
-            if (!validation)
-            {
-                ImGui.CloseCurrentPopup();
-            }
-
-            ImGui.Text("Are you sure you want to replace your current item restrictions configuration?");
-            ImGuiEx.LineCentered(() => ImGuiEx.TextUnderlined("This action cannot be undone."));
-            ImGui.PushStyleColor(ImGuiCol.Button, new Vector4(40 / 255f, 167 / 255f, 69 / 255f, 1.0f));
-            if (ImGui.Button("YES", new Vector2(100f, 0)))
-            {
-                if (_importedRestrictions != null)
-                {
-                    LazyLoot.Config.Restrictions.Items = _importedRestrictions;
-                    LazyLoot.Config.Save();
-                    Notify.Success("Imported Item Restrictions successfully!");
-                }
-
-                ImGui.CloseCurrentPopup();
-            }
-
-            ImGui.PopStyleColor();
-            ImGui.SameLine();
-            ImGui.PushStyleColor(ImGuiCol.Button, new Vector4(220 / 255f, 53 / 255f, 69 / 255f, 1.0f));
-            if (ImGui.Button("NO", new Vector2(-1, 0)))
-            {
-                ImGui.CloseCurrentPopup();
-            }
-
-            ImGui.PopStyleColor();
-            ImGui.EndPopup();
-        }
+        DrawImportConfirmation("import_item_confirmation", "Item", itemSheet,
+            imported => LazyLoot.Config.Restrictions.Items = imported);
     }
 
     private static bool ValidateImport<T>(ExcelSheet<T> sheet) where T : struct, IExcelRow<T>
@@ -657,150 +1150,33 @@ public class ConfigUi : Window, IDisposable
 
     private static void DrawUserRestrictionDuties()
     {
-        
-        ImGui.Dummy(new Vector2(0, 6));
-        ImGuiEx.LineCentered("DutyRestrictionWarning",
-            () =>
-            {
-                ImGui.PushStyleColor(ImGuiCol.Text, ImGuiColors.DalamudYellow);
-                ImGui.TextWrapped("These rules override the main restriction settings, but is overriden by the item restriction settings if they happen to collide.");
-                ImGui.PopStyleColor();
-            });
-        ImGui.Dummy(new Vector2(0, 6));
-        ImGui.Separator();
-        ImGui.Dummy(new Vector2(0, 6));
+        WarningText(
+            "These rules override the main restriction settings, but is overriden by the item restriction settings if they happen to collide.");
+        ImGui.Spacing();
 
         var duties = LazyLoot.Config.Restrictions.Duties;
-
         if (duties.Count == 0)
         {
-            ImGui.Dummy(new Vector2(0, 6));
-            ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(14, 12));
-            if (ImGui.BeginChild("##UserRestrictionDutyEmptyState", new Vector2(-1, 60), true,
-                    ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse))
-            {
-                ImGuiEx.TextCentered("No duties added.");
-                ImGuiEx.TextCentered("Click the Add duty below to start adding duties.");
-                ImGui.EndChild();
-            }
-
-            ImGui.PopStyleVar();
-            ImGui.Dummy(new Vector2(0, 6));
+            EmptyState("dutiesEmpty", "No duties added.", "Click Add duty below to start adding duties.");
         }
         else
         {
-            if (ImGui.BeginTable("UserRestrictionDutiesTable", 8, ImGuiTableFlags.Borders))
+            var cfcSheet = Svc.Data.GetExcelSheet<ContentFinderCondition>();
+            var typeSheet = Svc.Data.GetExcelSheet<ContentType>();
+            DrawRuleTable("UserRestrictionDutiesTable", "Type", duties, rule =>
             {
-                ImGui.TableSetupColumn("Enabled", ImGuiTableColumnFlags.WidthFixed, 50f);
-                ImGui.TableSetupColumn("Type", ImGuiTableColumnFlags.WidthFixed, 32f);
-                ImGui.TableSetupColumn("Name", ImGuiTableColumnFlags.WidthStretch);
-                ImGui.TableSetupColumn("Need", ImGuiTableColumnFlags.WidthFixed, 50f);
-                ImGui.TableSetupColumn("Greed", ImGuiTableColumnFlags.WidthFixed, 50f);
-                ImGui.TableSetupColumn("Pass", ImGuiTableColumnFlags.WidthFixed, 50f);
-                ImGui.TableSetupColumn("Nothing", ImGuiTableColumnFlags.WidthFixed, 50f);
-                ImGui.TableSetupColumn("", ImGuiTableColumnFlags.WidthFixed, 60f);
-                ImGui.TableHeadersRow();
-
-                for (var i = 0; i < duties.Count; i++)
-                {
-                    var duty = duties[i];
-                    var restrictedDuty = Svc.Data.GetExcelSheet<ContentFinderCondition>().GetRow(duty.Id);
-                    var enabled = duty.Enabled;
-                    ImGui.TableNextRow();
-                    ImGui.TableNextColumn();
-                    CenterText();
-                    if (ImGui.Checkbox($"##{duty.Id}", ref enabled))
-                    {
-                        duty.Enabled = enabled;
-                        LazyLoot.Config.Save();
-                    }
-
-                    ImGui.TableNextColumn();
-                    CenterText();
-
-                    ImGui.Image(GetDutyIcon(restrictedDuty), new Vector2(24, 24));
-                    if (ImGui.IsItemHovered())
-                        ImGui.SetTooltip((restrictedDuty is { HighEndDuty: true, ContentType.Value.RowId: 5 }
-                            ? Svc.Data.GetExcelSheet<ContentType>()
-                                .FirstOrDefault(x => x.RowId == 28).Name
-                            : restrictedDuty.ContentType.Value.Name).ToString());
-
-                    ImGui.TableNextColumn();
-                    ImGui.Text(restrictedDuty.Name.ToString());
-                    if (ImGui.IsItemHovered())
-                        ImGui.SetTooltip(restrictedDuty.Name.ToString());
-
-                    ImGui.TableNextColumn();
-                    CenterText();
-                    if (ImGui.RadioButton($"##need{duty.Id}", duty.RollRule == RollResult.Needed))
-                    {
-                        duty.RollRule = RollResult.Needed;
-                        LazyLoot.Config.Save();
-                    }
-
-                    ImGui.TableNextColumn();
-                    CenterText();
-                    if (ImGui.RadioButton($"##greed{duty.Id}", duty.RollRule == RollResult.Greeded))
-                    {
-                        duty.RollRule = RollResult.Greeded;
-                        LazyLoot.Config.Save();
-                    }
-
-                    ImGui.TableNextColumn();
-                    CenterText();
-                    if (ImGui.RadioButton($"##pass{duty.Id}", duty.RollRule == RollResult.Passed))
-                    {
-                        duty.RollRule = RollResult.Passed;
-                        LazyLoot.Config.Save();
-                    }
-
-                    ImGui.TableNextColumn();
-                    CenterText();
-                    if (ImGui.RadioButton($"##doNothing{duty.Id}", duty.RollRule == RollResult.UnAwarded))
-                    {
-                        duty.RollRule = RollResult.UnAwarded;
-                        LazyLoot.Config.Save();
-                    }
-
-                    ImGui.TableNextColumn();
-                    if (ImGui.Button($"Remove##{duty.Id}"))
-                    {
-                        LazyLoot.Config.Restrictions.Duties.RemoveAt(i);
-                        LazyLoot.Config.Save();
-                        break;
-                    }
-                }
-
-                ImGui.EndTable();
-            }
+                var duty = cfcSheet.GetRow(rule.Id);
+                var typeName = (duty is { HighEndDuty: true, ContentType.Value.RowId: 5 }
+                    ? typeSheet.FirstOrDefault(x => x.RowId == 28).Name
+                    : duty.ContentType.Value.Name).ToString();
+                return (GetDutyIcon(duty), duty.Name.ToString(), typeName);
+            });
         }
 
-        ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing, new Vector2(2, 0));
-        if (ImGui.Button("Export", new Vector2(60, 0)))
-        {
-            var json = System.Text.Json.JsonSerializer.Serialize(LazyLoot.Config.Restrictions.Duties);
-            ImGui.SetClipboardText(json);
-            Notify.Success("Duty Restrictions copied to clipboard!");
-        }
+        ImGui.Spacing();
+        DrawExportImport(LazyLoot.Config.Restrictions.Duties, "Duty", "import_duty_confirmation");
+        ImGui.SameLine(0, Theme.Px(Theme.Space.Xs));
 
-        ImGui.SameLine();
-        if (ImGui.Button("Import", new Vector2(60, 0)))
-        {
-            try
-            {
-                bool userImported = ImportFromClipboard("import_duty_confirmation");
-                if (!userImported)
-                {
-                    Notify.Error("Failed to import duty restriction settings - invalid format");
-                }
-            }
-            catch (Exception e)
-            {
-                e.Log();
-            }
-        }
-
-        ImGui.SameLine();
         var dutySheet = Svc.Data.GetExcelSheet<ContentFinderCondition>();
         Utils.PopupListButton(
             buttonLabel: "Add duty...",
@@ -825,7 +1201,7 @@ public class ConfigUi : Window, IDisposable
             getItemLabel: duty => $" {duty.Name} (ID: {duty.RowId})",
             renderItem: duty =>
             {
-                ImGui.Image(GetDutyIcon(duty), new Vector2(16, 16));
+                ImGui.Image(GetDutyIcon(duty), new Vector2(16, 16) * ImGuiHelpers.GlobalScale);
                 if (ImGui.IsItemHovered())
                     ImGui.SetTooltip(duty.Name.ToString());
                 ImGui.SameLine();
@@ -842,146 +1218,82 @@ public class ConfigUi : Window, IDisposable
             }
         );
 
-        ImGui.PopStyleVar();
+        DrawImportConfirmation("import_duty_confirmation", "Duty", dutySheet,
+            imported => LazyLoot.Config.Restrictions.Duties = imported);
+    }
 
-        if (ImGui.BeginPopup("import_duty_confirmation", ImGuiWindowFlags.AlwaysAutoResize))
+    private static void DrawOutput()
+    {
+        using (Widgets.Card("outputChat"))
         {
-            var validation = ValidateImport(dutySheet);
-            if (!validation)
-            {
-                ImGui.CloseCurrentPopup();
-            }
+            Widgets.SectionHeader(FontAwesomeIcon.Comment, "Roll Result Information");
+            Widgets.ToggleSwitchLabeled("Display roll information in chat.", ref LazyLoot.Config.EnableChatLogMessage);
+        }
 
-            ImGui.Text("Are you sure you want to replace your current duty restrictions configuration?");
-            ImGuiEx.LineCentered(() => ImGuiEx.TextUnderlined("This action cannot be undone."));
-            ImGui.PushStyleColor(ImGuiCol.Button, new Vector4(40 / 255f, 167 / 255f, 69 / 255f, 1.0f));
-            if (ImGui.Button("YES", new Vector2(100f, 0)))
-            {
-                if (_importedRestrictions != null)
-                {
-                    duties = _importedRestrictions;
-                    LazyLoot.Config.Save();
-                    Notify.Success("Imported Duty Restrictions successfully!");
-                }
+        using (Widgets.Card("outputToasts"))
+        {
+            Widgets.SectionHeader(FontAwesomeIcon.Bell, "Display as Toasts");
+            MutedTextWrapped("Show your roll information as a pop-up toast, using the various styles below.");
+            Widgets.ToggleSwitchLabeled("Quest", ref LazyLoot.Config.EnableQuestToast);
+            ImGui.SameLine(0, Theme.Px(Theme.Space.Lg));
+            Widgets.ToggleSwitchLabeled("Normal", ref LazyLoot.Config.EnableNormalToast);
+            ImGui.SameLine(0, Theme.Px(Theme.Space.Lg));
+            Widgets.ToggleSwitchLabeled("Error", ref LazyLoot.Config.EnableErrorToast);
+        }
 
-                ImGui.CloseCurrentPopup();
-            }
-
-            ImGui.PopStyleColor();
-            ImGui.SameLine();
-            ImGui.PushStyleColor(ImGuiCol.Button, new Vector4(220 / 255f, 53 / 255f, 69 / 255f, 1.0f));
-            if (ImGui.Button("NO", new Vector2(-1, 0)))
-            {
-                ImGui.CloseCurrentPopup();
-            }
-
-            ImGui.PopStyleColor();
-            ImGui.EndPopup();
+        using (Widgets.Card("outputDtr"))
+        {
+            Widgets.SectionHeader(FontAwesomeIcon.Server, "Server Info Bar (DTR)");
+            Widgets.ToggleSwitchLabeled("Show LazyLoot in the Server Info Bar###LazyLootDtrEnabled",
+                ref LazyLoot.Config.ShowDtrEntry);
+            StatusBadge(LazyLoot.Config.ShowDtrEntry);
+            MutedTextWrapped("Show/hide LazyLoot in the Dalamud Server Info Bar (DTR).");
         }
     }
 
-    private static void DrawUserRestriction()
+    private static void DrawFulf()
     {
-        if (ImGui.BeginTabBar("PerItemDutyConfigTabs"))
+        using (Widgets.Card("fulfAbout"))
         {
-            if (ImGui.BeginTabItem("Everywhere..."))
-            {
-                DrawUserRestrictionEverywhere();
-                ImGui.EndTabItem();
-            }
-
-            if (ImGui.BeginTabItem("... but for these Items"))
-            {
-                DrawUserRestrictionItems();
-                ImGui.EndTabItem();
-            }
-
-            if (ImGui.BeginTabItem("... but for these Duties"))
-            {
-                DrawUserRestrictionDuties();
-                ImGui.EndTabItem();
-            }
-
-            ImGui.EndTabBar();
+            Widgets.SectionHeader(FontAwesomeIcon.Magic, "Fancy Ultimate Lazy Feature");
+            MutedTextWrapped(
+                "Fancy Ultimate Lazy Feature (FULF) is a set and forget feature that will automatically roll on items for you instead of having to use the commands on the Rolling page.");
+            ImGui.Spacing();
+            CommandTable("FulfCommands",
+                ("/fulf need", "Set FULF to Needing mode, where it will follow the /lazy need rules."),
+                ("/fulf greed", "Set FULF to Greeding mode, where it will follow the /lazy greed rules."),
+                ("/fulf pass", "Set FULF to Passing mode, where it will follow the /lazy pass rules."));
         }
-    }
 
-    private void DrawChatAndToast()
-    {
-        ImGuiEx.LineCentered("ChatInfoLabel", () => ImGuiEx.TextUnderlined("Roll Result Information"));
-        ImGui.Checkbox("Display roll information in chat.", ref LazyLoot.Config.EnableChatLogMessage);
-        ImGui.Spacing();
-        ImGuiEx.LineCentered("ToastLabel", () => ImGuiEx.TextUnderlined("Display as Toasts"));
-        ImGuiComponents.HelpMarker("Show your roll information as a pop-up toast, using the various styles below.");
-        ImGui.Checkbox("Quest", ref LazyLoot.Config.EnableQuestToast);
-        ImGui.SameLine();
-        ImGui.Checkbox("Normal", ref LazyLoot.Config.EnableNormalToast);
-        ImGui.SameLine();
-        ImGui.Checkbox("Error", ref LazyLoot.Config.EnableErrorToast);
-    }
+        using (Widgets.Card("fulfSettings"))
+        {
+            Widgets.SectionHeader(FontAwesomeIcon.SlidersH, "Settings");
 
-    private static void DrawDtrToggle()
-    {
-        ImGui.Spacing();
-        ImGui.Text("Server Info Bar (DTR)");
-        ImGui.Checkbox("###LazyLootDtrEnabled", ref LazyLoot.Config.ShowDtrEntry);
-        ImGui.SameLine();
-        ImGui.TextColored(
-            LazyLoot.Config.ShowDtrEntry ? ImGuiColors.HealerGreen : ImGuiColors.DalamudRed,
-            LazyLoot.Config.ShowDtrEntry ? "DTR Enabled" : "DTR Disabled"
-        );
-        ImGui.TextWrapped("Show/hide LazyLoot in the Dalamud Server Info Bar (DTR).");
-    }
+            Widgets.ToggleSwitchLabeled("FULF###FulfEnabled", ref LazyLoot.Config.FulfEnabled);
+            StatusBadge(LazyLoot.Config.FulfEnabled);
 
-    private void DrawFulf()
-    {
-        ImGuiEx.LineCentered("FULFLabel", () => ImGuiEx.TextUnderlined("Fancy Ultimate Lazy Feature"));
+            if (LazyLoot.Config.RestrictionWeeklyLockoutItems && LazyLoot.Config.WeeklyLockoutDutyActive)
+                WarningText(
+                    "Weekly Lockout Duty detected: FULF and /lazy rolls are temporarily disabled until you leave this duty or disable the weekly lockout setting.");
 
-        ImGui.TextWrapped(
-            "Fancy Ultimate Lazy Feature (FULF) is a set and forget feature that will automatically roll on items for you instead of having to use the commands above.");
-        ImGui.Separator();
-        ImGui.Columns(2, ImU8String.Empty, false);
-        ImGui.SetColumnWidth(0, 80);
-        ImGui.Text("/fulf need");
-        ImGui.NextColumn();
-        ImGui.Text("Set FULF to Needing mode, where it will follow the /lazy need rules.");
-        ImGui.NextColumn();
-        ImGui.Text("/fulf greed");
-        ImGui.NextColumn();
-        ImGui.Text("Set FULF to Greeding mode, where it will follow the /lazy greed rules.");
-        ImGui.NextColumn();
-        ImGui.Text("/fulf pass");
-        ImGui.NextColumn();
-        ImGui.Text("Set FULF to Passing mode, where it will follow the /lazy pass rules.");
-        ImGui.NextColumn();
-        ImGui.Columns(1);
-        ImGui.Separator();
-        ImGui.Checkbox("###FulfEnabled", ref LazyLoot.Config.FulfEnabled);
-        ImGui.SameLine();
-        ImGui.TextColored(LazyLoot.Config.FulfEnabled ? ImGuiColors.HealerGreen : ImGuiColors.DalamudRed,
-            LazyLoot.Config.FulfEnabled ? "FULF Enabled" : "FULF Disabled");
-        if (LazyLoot.Config.RestrictionWeeklyLockoutItems && LazyLoot.Config.WeeklyLockoutDutyActive)
-            ImGui.TextColored(ImGuiColors.DalamudYellow,
-                "Weekly Lockout Duty detected: FULF and /lazy rolls are temporarily disabled until you leave this duty or disable the weekly lockout setting.");
+            ImGui.SetNextItemWidth(Theme.Px(120f));
+            if (ImGui.Combo("Roll options", ref LazyLoot.Config.FulfRoll, new[] { "Need", "Greed", "Pass" }, 3))
+                LazyLoot.Config.Save();
 
-        ImGui.SetNextItemWidth(100);
+            Widgets.GroupLabel("First Roll Delay Range (In seconds)");
+            ImGui.SetNextItemWidth(Theme.Px(120f));
+            ImGui.DragFloat("Minimum Delay in seconds. ", ref LazyLoot.Config.FulfMinRollDelayInSeconds, 0.1F);
 
-        if (ImGui.Combo("Roll options", ref LazyLoot.Config.FulfRoll, new[] { "Need", "Greed", "Pass" }, 3))
-            LazyLoot.Config.Save();
+            if (LazyLoot.Config.FulfMinRollDelayInSeconds >= LazyLoot.Config.FulfMaxRollDelayInSeconds)
+                LazyLoot.Config.FulfMinRollDelayInSeconds = LazyLoot.Config.FulfMaxRollDelayInSeconds - 0.1f;
 
-        ImGui.Text("First Roll Delay Range (In seconds)");
-        ImGui.SetNextItemWidth(100);
-        ImGui.DragFloat("Minimum Delay in seconds. ", ref LazyLoot.Config.FulfMinRollDelayInSeconds, 0.1F);
+            if (LazyLoot.Config.FulfMinRollDelayInSeconds < 1.5f) LazyLoot.Config.FulfMinRollDelayInSeconds = 1.5f;
 
-        if (LazyLoot.Config.FulfMinRollDelayInSeconds >= LazyLoot.Config.FulfMaxRollDelayInSeconds)
-            LazyLoot.Config.FulfMinRollDelayInSeconds = LazyLoot.Config.FulfMaxRollDelayInSeconds - 0.1f;
+            ImGui.SetNextItemWidth(Theme.Px(120f));
+            ImGui.DragFloat("Maximum Delay in seconds. ", ref LazyLoot.Config.FulfMaxRollDelayInSeconds, 0.1F);
 
-        if (LazyLoot.Config.FulfMinRollDelayInSeconds < 1.5f) LazyLoot.Config.FulfMinRollDelayInSeconds = 1.5f;
-
-        ImGui.SetNextItemWidth(100);
-        ImGui.DragFloat("Maximum Delay in seconds. ", ref LazyLoot.Config.FulfMaxRollDelayInSeconds, 0.1F);
-
-        if (LazyLoot.Config.FulfMaxRollDelayInSeconds <= LazyLoot.Config.FulfMinRollDelayInSeconds)
-            LazyLoot.Config.FulfMaxRollDelayInSeconds = LazyLoot.Config.FulfMinRollDelayInSeconds + 0.1f;
+            if (LazyLoot.Config.FulfMaxRollDelayInSeconds <= LazyLoot.Config.FulfMinRollDelayInSeconds)
+                LazyLoot.Config.FulfMaxRollDelayInSeconds = LazyLoot.Config.FulfMinRollDelayInSeconds + 0.1f;
+        }
     }
 }

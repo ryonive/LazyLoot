@@ -80,7 +80,7 @@ internal static class Utils
         if (!string.IsNullOrEmpty(popupTitle))
         {
             ImGuiEx.TextCentered(popupTitle);
-            ImGui.Dummy(new Vector2(0, 4));
+            ImGui.Dummy(new Vector2(0, UI.Theme.Px(UI.Theme.Space.Xs)));
         }
 
         var now = ImGui.GetTime();
@@ -106,23 +106,18 @@ internal static class Utils
                 .DefaultIfEmpty(200f)
                 .Max();
 
-        var width = MathF.Max(minWidth, widest + 30f);
-        ImGui.SetNextItemWidth(width);
+        var width = MathF.Max(minWidth * ImGuiHelpers.GlobalScale, widest + UI.Theme.Px(30f));
 
-        if (state.FocusOnOpen)
-        {
-            ImGui.SetKeyboardFocusHere();
-            state.FocusOnOpen = false;
-        }
-        
-        ImGui.InputText("##popupListSearch", ref state.Query, inputMaxLength);
-        ImGui.Dummy(new Vector2(0, 4));
+        UI.Widgets.SearchBox("##popupListSearch", "Search by name or ID...", ref state.Query, width, inputMaxLength,
+            state.FocusOnOpen);
+        state.FocusOnOpen = false;
+        ImGui.Dummy(new Vector2(0, UI.Theme.Px(UI.Theme.Space.Xs)));
 
-        var childSize = listSize ?? new Vector2(width, 200);
+        var childSize = listSize ?? new Vector2(width, UI.Theme.Px(200f));
         try
         {
             var style = ImGui.GetStyle();
-            ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing, style.ItemSpacing with { Y = 6f });
+            ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing, style.ItemSpacing with { Y = UI.Theme.Px(6f) });
             if (ImGui.BeginChild("##popupListResults", childSize, true))
             {
                 foreach (var item in state.CachedResults)

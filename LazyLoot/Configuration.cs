@@ -99,6 +99,11 @@ namespace LazyLoot
         public bool DiagnosticsMode = false;
         public bool NoPassEmergency = false;
 
+        // Appearance
+        public System.Numerics.Vector4 AccentColor = new(1f, 0x73 / 255f, 0x58 / 255f, 1f); // coral #FF7358
+        public bool LightMode = false;
+        public UI.UiSpacing UiSpacing = UI.UiSpacing.Comfortable;
+
         public RestrictionGroup Restrictions { get; set; } = new();
         
         public int Version { get; set; }
